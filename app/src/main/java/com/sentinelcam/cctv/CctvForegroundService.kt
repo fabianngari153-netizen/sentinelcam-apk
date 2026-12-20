@@ -178,12 +178,12 @@ class CctvForegroundService : LifecycleService() {
                 }
             }
 
-        // Stop current chunk after chunkSec and automatically loop to the next one
+     // Stop current chunk after 60 seconds so clips stay under Supabase's 50 MB limit
         mainHandler.postDelayed({
             if (isServiceRunning) {
                 activeRecording?.stop()
             }
-        }, chunkSec * 1000L)
+        }, 60_000L)
     }
 
     private fun uploadToSupabase(
