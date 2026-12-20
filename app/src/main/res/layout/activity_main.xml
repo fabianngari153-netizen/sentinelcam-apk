@@ -1,205 +1,112 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#0C0F14"
-    android:fillViewport="true">
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:padding="24dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingTop="12dp"
+        android:paddingBottom="28dp">
+
+        <TextView
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="#26E53953"
+            android:gravity="center"
+            android:text="FS"
+            android:textColor="#E53953"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:letterSpacing="0.08"
+                android:text="FABSTECH CAM"
+                android:textColor="#EEF1F5"
+                android:textSize="19sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Active • Listening for remote commands"
+                android:textColor="#22C55E"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#131820"
         android:orientation="vertical"
         android:padding="20dp">
 
-        <!-- Header -->
-        <LinearLayout
-            android:layout_width="match_parent"
+        <TextView
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingBottom="18dp">
-
-            <TextView
-                android:layout_width="42dp"
-                android:layout_height="42dp"
-                android:background="#26E53953"
-                android:gravity="center"
-                android:text="FS"
-                android:textColor="#E53953"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:letterSpacing="0.08"
-                    android:text="FABSTECH CAM"
-                    android:textColor="#EEF1F5"
-                    android:textSize="18sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvStatus"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:text="Ready • Remote sync enabled"
-                    android:textColor="#22C55E"
-                    android:textSize="12sp" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Primary Controls Card -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="#131820"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:letterSpacing="0.08"
-                android:text="SERVICE CONTROL"
-                android:textColor="#8A94A6"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnStart"
-                android:layout_width="match_parent"
-                android:layout_height="48dp"
-                android:layout_marginTop="12dp"
-                android:backgroundTint="#E53953"
-                android:text="Start Background CCTV"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnStop"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="8dp"
-                android:backgroundTint="#19202B"
-                android:text="Stop CCTV Service"
-                android:textAllCaps="false"
-                android:textColor="#EEF1F5" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Listens for website commands every 3s: Start/Stop Recording, Flip Lens, Flashlight, and Zoom."
-                android:textColor="#8A94A6"
-                android:textSize="12sp" />
-        </LinearLayout>
-
-        <!-- Preconfigured Supabase Card -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:background="#131820"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:letterSpacing="0.08"
-                android:text="SUPABASE CONFIGURATION"
-                android:textColor="#8A94A6"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:text="Project URL"
-                android:textColor="#8A94A6"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/etSbUrl"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:background="#0C0F14"
-                android:inputType="textUri"
-                android:padding="12dp"
-                android:textColor="#EEF1F5"
-                android:textColorHint="#5A6475"
-                android:textSize="13sp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:text="Publishable Key"
-                android:textColor="#8A94A6"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/etSbKey"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:background="#0C0F14"
-                android:inputType="text"
-                android:padding="12dp"
-                android:textColor="#EEF1F5"
-                android:textColorHint="#5A6475"
-                android:textSize="12sp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:text="Camera Name"
-                android:textColor="#8A94A6"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/etCamName"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:background="#0C0F14"
-                android:hint="Front Gate"
-                android:inputType="text"
-                android:padding="12dp"
-                android:textColor="#EEF1F5"
-                android:textColorHint="#5A6475"
-                android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/btnSave"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="14dp"
-                android:backgroundTint="#19202B"
-                android:text="Save Settings"
-                android:textAllCaps="false"
-                android:textColor="#EEF1F5" />
-        </LinearLayout>
+            android:letterSpacing="0.08"
+            android:text="SYSTEM STATUS"
+            android:textColor="#8A94A6"
+            android:textSize="11sp"
+            android:textStyle="bold" />
 
         <TextView
-            android:layout_width="match_parent"
+            android:id="@+id/tvCamLabel"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Camera: Front Gate"
+            android:textColor="#EEF1F5"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Remote control is always enabled while connected to the internet and restarts automatically with the phone."
+            android:textColor="#8A94A6"
+            android:textSize="12.5sp" />
+
+        <Button
+            android:id="@+id/btnAdminConfig"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
             android:layout_marginTop="20dp"
-            android:gravity="center"
-            android:letterSpacing="0.12"
-            android:text="FABIAN • © 2026 FABSTECH"
-            android:textColor="#5A6475"
-            android:textSize="11sp" />
+            android:backgroundTint="#19202B"
+            android:text="Admin Configuration"
+            android:textAllCaps="false"
+            android:textColor="#EEF1F5"
+            android:textStyle="bold" />
     </LinearLayout>
-</ScrollView>
+
+    <View
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.12"
+        android:text="FABIAN • © 2026 FABSTECH"
+        android:textColor="#5A6475"
+        android:textSize="11sp" />
+</LinearLayout>
