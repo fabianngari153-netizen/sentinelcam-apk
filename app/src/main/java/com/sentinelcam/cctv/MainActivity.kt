@@ -1,92 +1,69 @@
 package com.sentinelcam.cctv
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private val PERM_REQ = 101
+    private val http = OkHttpClient()
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private lateinit var tvStatus: TextView
+    private lateinit var tvCamLabel: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val etSbUrl = findViewById<EditText>(R.id.etSbUrl)
-        val etSbKey = findViewById<EditText>(R.id.etSbKey)
-        val etCamName = findViewById<EditText>(R.id.etCamName)
-        val tvStatus = findViewById<TextView>(R.id.tvStatus)
-        val btnSave = findViewById<Button>(R.id.btnSave)
-        val btnStart = findViewById<Button>(R.id.btnStart)
-        val btnStop = findViewById<Button>(R.id.btnStop)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvCamLabel = findViewById(R.id.tvCamLabel)
+        val btnAdminConfig = findViewById<Button>(R.id.btnAdminConfig)
 
         val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-
-        // Preconfigure and display defaults if nothing is saved yet
-        val savedUrl = prefs.getString("sb_url", CctvForegroundService.DEFAULT_SB_URL)
-            ?.takeIf { it.isNotBlank() } ?: CctvForegroundService.DEFAULT_SB_URL
-        val savedKey = prefs.getString("sb_key", CctvForegroundService.DEFAULT_SB_KEY)
-            ?.takeIf { it.isNotBlank() } ?: CctvForegroundService.DEFAULT_SB_KEY
-        val savedCam = prefs.getString("cam_name", "Front Gate") ?: "Front Gate"
-
-        prefs.edit()
-            .putString("sb_url", savedUrl)
-            .putString("sb_key", savedKey)
-            .putString("cam_name", savedCam)
-            .apply()
-
-        etSbUrl.setText(savedUrl)
-        etSbKey.setText(savedKey)
-        etCamName.setText(savedCam)
-
-        btnSave.setOnClickListener {
-            val url = etSbUrl.text.toString().trim().ifEmpty { CctvForegroundService.DEFAULT_SB_URL }
-            val key = etSbKey.text.toString().trim().ifEmpty { CctvForegroundService.DEFAULT_SB_KEY }
-            val cam = etCamName.text.toString().trim().ifEmpty { "Front Gate" }
-
+        if (prefs.getString("sb_url", "").isNullOrBlank()) {
             prefs.edit()
-                .putString("sb_url", url)
-                .putString("sb_key", key)
-                .putString("cam_name", cam)
+                .putString("sb_url", CctvForegroundService.DEFAULT_SB_URL)
+                .putString("sb_key", CctvForegroundService.DEFAULT_SB_KEY)
+                .putString("cam_name", "Front Gate")
                 .apply()
-
-            etSbUrl.setText(url)
-            etSbKey.setText(key)
-            etCamName.setText(cam)
-            Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
         }
+        tvCamLabel.text = "Camera: ${prefs.getString("cam_name", "Front Gate")}"
 
-        btnStart.setOnClickListener {
-            btnSave.performClick()
-            if (hasPermissions()) {
-                val svcIntent = Intent(this, CctvForegroundService::class.java)
-                ContextCompat.startForegroundService(this, svcIntent)
-                tvStatus.text = "Running • Listening for web commands"
-                Toast.makeText(this, "FABSTECH CAM started", Toast.LENGTH_SHORT).show()
-            } else {
-                requestNeededPermissions()
-            }
-        }
-
-        btnStop.setOnClickListener {
-            stopService(Intent(this, CctvForegroundService::class.java))
-            tvStatus.text = "Stopped • Tap Start to resume"
-            Toast.makeText(this, "FABSTECH CAM stopped", Toast.LENGTH_SHORT).show()
-        }
-
-        if (!hasPermissions()) {
+        // Always start remote-control service automatically on launch
+        if (hasPermissions()) {
+            startCctvService()
+        } else {
             requestNeededPermissions()
         }
+
+        btnAdminConfig.setOnClickListener {
+            showAdminLoginDialog()
+        }
+    }
+
+    private fun startCctvService() {
+        val svcIntent = Intent(this, CctvForegroundService::class.java)
+        ContextCompat.startForegroundService(this, svcIntent)
+        tvStatus.text = "Active • Listening for remote commands"
     }
 
     private fun hasPermissions(): Boolean {
@@ -101,5 +78,116 @@ class MainActivity : AppCompatActivity() {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         ActivityCompat.requestPermissions(this, perms.toTypedArray(), PERM_REQ)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == PERM_REQ && hasPermissions()) {
+            startCctvService()
+        } else {
+            tvStatus.text = "Camera & Audio permissions required"
+        }
+    }
+
+    private fun showAdminLoginDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val etUser = EditText(this).apply { hint = "Username" }
+        val etPass = EditText(this).apply {
+            hint = "Password"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        layout.addView(etUser)
+        layout.addView(etPass)
+
+        AlertDialog.Builder(this)
+            .setTitle("Admin Login Required")
+            .setView(layout)
+            .setPositiveButton("Sign In") { _, _ ->
+                verifyFirebaseLogin(etUser.text.toString().trim(), etPass.text.toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun verifyFirebaseLogin(username: String, password: String) {
+        executor.execute {
+            try {
+                val req = Request.Builder()
+                    .url(CctvForegroundService.DEFAULT_FB_USERS)
+                    .get()
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("Network error")
+                    val root = JSONObject(resp.body?.string() ?: "{}")
+                    var matched = false
+                    val keys = root.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val u = root.optJSONObject(k) ?: continue
+                        val un = u.optString("username", k).trim()
+                        val pw = u.optString("password", "")
+                        if (un.equals(username, ignoreCase = true) && pw == password) {
+                            matched = true
+                            break
+                        }
+                    }
+                    runOnUiThread {
+                        if (matched) {
+                            showConfigEditorDialog()
+                        } else {
+                            Toast.makeText(this, "Invalid username or password", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Login failed: check internet", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun showConfigEditorDialog() {
+        val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val etUrl = EditText(this).apply {
+            hint = "Project URL"
+            setText(prefs.getString("sb_url", CctvForegroundService.DEFAULT_SB_URL))
+        }
+        val etKey = EditText(this).apply {
+            hint = "Publishable Key"
+            setText(prefs.getString("sb_key", CctvForegroundService.DEFAULT_SB_KEY))
+        }
+        val etCam = EditText(this).apply {
+            hint = "Camera Name"
+            setText(prefs.getString("cam_name", "Front Gate"))
+        }
+        layout.addView(etUrl)
+        layout.addView(etKey)
+        layout.addView(etCam)
+
+        AlertDialog.Builder(this)
+            .setTitle("Admin Configuration")
+            .setView(layout)
+            .setPositiveButton("Save") { _, _ ->
+                val url = etUrl.text.toString().trim().ifEmpty { CctvForegroundService.DEFAULT_SB_URL }
+                val key = etKey.text.toString().trim().ifEmpty { CctvForegroundService.DEFAULT_SB_KEY }
+                val cam = etCam.text.toString().trim().ifEmpty { "Front Gate" }
+                prefs.edit()
+                    .putString("sb_url", url)
+                    .putString("sb_key", key)
+                    .putString("cam_name", cam)
+                    .apply()
+                tvCamLabel.text = "Camera: $cam"
+                Toast.makeText(this, "Configuration updated", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 }
