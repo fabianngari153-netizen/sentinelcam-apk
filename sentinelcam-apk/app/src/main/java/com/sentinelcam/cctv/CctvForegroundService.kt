@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -22,6 +23,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -32,115 +34,249 @@ import kotlin.math.abs
 
 class CctvForegroundService : LifecycleService() {
 
+    companion object {
+        const val DEFAULT_SB_URL = "https://lbypuhycjshnqknytyik.supabase.co"
+        const val DEFAULT_SB_KEY = "sb_publishable_v3ex5JiAhjJC14TgYC-b6g_j7Qo65fV"
+        const val DEFAULT_FB_USERS = "https://fabstech-security-lab-default-rtdb.firebaseio.com/users.json"
+    }
+
     private val CHANNEL_ID = "sentinelcam_cctv_channel"
     private val NOTIF_ID = 1001
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val chunkStopHandler = Handler(Looper.getMainLooper())
     private val uploadExecutor = Executors.newSingleThreadExecutor()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val commandExecutor = Executors.newSingleThreadExecutor()
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var boundCamera: Camera? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var isServiceRunning = false
+
+    @Volatile private var isServiceRunning = false
+    private var isCameraReady = false
+    private var isSwitchingLens = false
+
+    // Remote state
+    private var remoteRecording = true
+    private var currentLens = "back"
+    private var currentFlash = false
+    private var currentZoom = 1.0f
 
     // Motion Detection State
     private var prevLuma: ByteArray? = null
     @Volatile private var motionDetectedInChunk = false
 
+    private val chunkStopRunnable = Runnable {
+        if (isServiceRunning && activeRecording != null) {
+            try { activeRecording?.stop() } catch (_: Exception) {}
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("Initializing camera..."))
+        startForeground(NOTIF_ID, buildNotification("FabsTech • Connecting..."))
 
-        // Keep CPU awake when screen is locked/off
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SentinelCam::RecordingWakeLock")
-        wakeLock?.acquire(12 * 60 * 60 * 1000L) // 12h safety window, renewed automatically
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FabsTechCam::WakeLock")
+        wakeLock?.acquire(12 * 60 * 60 * 1000L)
 
         isServiceRunning = true
-        startCameraAndLoop()
+        initCameraProvider()
+        startRemoteCommandPoller()
+    }
+
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_STICKY // Auto-restart if Android kills the service
     }
 
     override fun onDestroy() {
         isServiceRunning = false
+        chunkStopHandler.removeCallbacksAndMessages(null)
         mainHandler.removeCallbacksAndMessages(null)
-        activeRecording?.stop()
+        try { activeRecording?.stop() } catch (_: Exception) {}
         activeRecording = null
         wakeLock?.let { if (it.isHeld) it.release() }
         uploadExecutor.shutdown()
         analysisExecutor.shutdown()
+        commandExecutor.shutdown()
         super.onDestroy()
     }
 
-    private fun startCameraAndLoop() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-            val recorder = Recorder.Builder()
-                .setQualitySelector(QualitySelector.from(Quality.SD)) // 480p: ~15-25MB per 3-5 min clip
-                .build()
-            videoCapture = VideoCapture.withOutput(recorder)
+    private fun getSbConfig(): Pair<String, String> {
+        val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
+        val url = prefs.getString("sb_url", DEFAULT_SB_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_SB_URL
+        val key = prefs.getString("sb_key", DEFAULT_SB_KEY)?.takeIf { it.isNotBlank() } ?: DEFAULT_SB_KEY
+        return Pair(url.removeSuffix("/"), key)
+    }
 
-            // Lightweight on-device motion analyzer using Y (luminance) plane
-            val imageAnalyzer = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also { it.setAnalyzer(analysisExecutor) { frame -> analyzeMotion(frame) } }
-
+    private fun initCameraProvider() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
             try {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
-                    this,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    videoCapture,
-                    imageAnalyzer
-                )
-                recordNextChunk()
+                cameraProvider = future.get()
+                bindCamera()
             } catch (e: Exception) {
-                Log.e("SentinelCam", "Camera bind failed", e)
-                updateNotification("Camera error: ${e.message}")
+                Log.e("FabsTechCam", "Camera provider failed", e)
+                updateNotification("Camera init failed")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun analyzeMotion(image: ImageProxy) {
-        val buffer = image.planes[0].buffer
-        val data = ByteArray(buffer.remaining())
-        buffer.get(data)
+    private fun bindCamera() {
+        val provider = cameraProvider ?: return
+        isCameraReady = false
 
-        val previous = prevLuma
-        if (previous != null && previous.size == data.size) {
-            var diffSum = 0L
-            val step = 64 // Sample every 64th byte to keep CPU/heat very low
-            var samples = 0
-            var i = 0
-            while (i < data.size) {
-                val cur = data[i].toInt() and 0xFF
-                val prv = previous[i].toInt() and 0xFF
-                diffSum += abs(cur - prv)
-                samples++
-                i += step
+        val recorder = Recorder.Builder()
+            .setQualitySelector(QualitySelector.from(Quality.SD))
+            .build()
+        videoCapture = VideoCapture.withOutput(recorder)
+
+        val imageAnalyzer = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .also { it.setAnalyzer(analysisExecutor) { frame -> analyzeMotion(frame) } }
+
+        val selector = if (currentLens.equals("front", ignoreCase = true)) {
+            CameraSelector.DEFAULT_FRONT_CAMERA
+        } else {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
+
+        try {
+            provider.unbindAll()
+            boundCamera = provider.bindToLifecycle(this, selector, videoCapture, imageAnalyzer)
+            isCameraReady = true
+            isSwitchingLens = false
+            applyCameraControls()
+
+            if (remoteRecording) {
+                startRecordingIfNeeded()
+            } else {
+                updateNotification("Standby • Paused remotely")
             }
-            if (samples > 0 && (diffSum / samples) > 18) {
-                motionDetectedInChunk = true
+        } catch (e: Exception) {
+            isSwitchingLens = false
+            Log.e("FabsTechCam", "Camera bind failed", e)
+            updateNotification("Camera error: ${e.message}")
+        }
+    }
+
+    private fun applyCameraControls() {
+        val cam = boundCamera ?: return
+        try {
+            val useTorch = currentLens.equals("back", ignoreCase = true) && currentFlash
+            if (cam.cameraInfo.hasFlashUnit()) {
+                cam.cameraControl.enableTorch(useTorch)
+            }
+            val zoomState = cam.cameraInfo.zoomState.value
+            val maxZ = zoomState?.maxZoomRatio ?: 5.0f
+            cam.cameraControl.setZoomRatio(currentZoom.coerceIn(1.0f, maxZ))
+        } catch (e: Exception) {
+            Log.e("FabsTechCam", "Control error: ${e.message}")
+        }
+    }
+
+    private fun startRemoteCommandPoller() {
+        commandExecutor.execute {
+            while (isServiceRunning) {
+                try {
+                    val (sbUrl, sbKey) = getSbConfig()
+                    val req = Request.Builder()
+                        .url("$sbUrl/rest/v1/device_commands?id=eq.front_gate&select=*")
+                        .addHeader("Authorization", "Bearer $sbKey")
+                        .addHeader("apikey", sbKey)
+                        .get()
+                        .build()
+
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: "[]"
+                            val arr = JSONArray(body)
+                            if (arr.length() > 0) {
+                                val obj = arr.getJSONObject(0)
+                                val wantRec = obj.optBoolean("is_recording", true)
+                                val wantLens = obj.optString("camera_lens", "back").lowercase(Locale.ROOT)
+                                val wantFlash = obj.optBoolean("flashlight", false)
+                                val wantZoom = obj.optDouble("zoom_ratio", 1.0).toFloat()
+
+                                mainHandler.post {
+                                    handleRemoteState(wantRec, wantLens, wantFlash, wantZoom)
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("FabsTechCam", "Poll error (retrying): ${e.message}")
+                }
+                try { Thread.sleep(3000L) } catch (_: InterruptedException) { break }
             }
         }
-        prevLuma = data
-        image.close()
+    }
+
+    private fun handleRemoteState(wantRec: Boolean, wantLens: String, wantFlash: Boolean, wantZoom: Float) {
+        if (!isServiceRunning || isSwitchingLens) return
+
+        val lensChanged = wantLens != currentLens
+        val flashChanged = wantFlash != currentFlash
+        val zoomChanged = abs(wantZoom - currentZoom) > 0.05f
+        val recChanged = wantRec != remoteRecording
+
+        remoteRecording = wantRec
+        currentFlash = wantFlash
+        currentZoom = wantZoom
+
+        // Safe camera flip: stop recording first, wait 500ms, then rebind new lens
+        if (lensChanged) {
+            isSwitchingLens = true
+            currentLens = wantLens
+            chunkStopHandler.removeCallbacks(chunkStopRunnable)
+            updateNotification("Switching to ${currentLens.uppercase()} lens...")
+            try { activeRecording?.stop() } catch (_: Exception) {}
+            activeRecording = null
+            mainHandler.postDelayed({
+                if (isServiceRunning) bindCamera()
+            }, 500L)
+            return
+        }
+
+        if (flashChanged || zoomChanged) {
+            applyCameraControls()
+        }
+
+        if (recChanged) {
+            if (remoteRecording) {
+                startRecordingIfNeeded()
+            } else {
+                chunkStopHandler.removeCallbacks(chunkStopRunnable)
+                try { activeRecording?.stop() } catch (_: Exception) {}
+                activeRecording = null
+                updateNotification("Standby • Paused remotely")
+            }
+        }
+    }
+
+    private fun startRecordingIfNeeded() {
+        if (!isServiceRunning || !remoteRecording || !isCameraReady || isSwitchingLens) return
+        if (activeRecording != null) return // Already recording
+        recordNextChunk()
     }
 
     private fun recordNextChunk() {
-        if (!isServiceRunning) return
+        if (!isServiceRunning || !remoteRecording || !isCameraReady || isSwitchingLens) return
         val capture = videoCapture ?: return
+
         val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-        val chunkMin = prefs.getInt("chunk_min", 3).coerceIn(1, 5)
-        val chunkSec = chunkMin * 60
         val camName = prefs.getString("cam_name", "Front Gate") ?: "Front Gate"
         val motionOnly = prefs.getBoolean("motion_only", false)
 
@@ -152,38 +288,65 @@ class CctvForegroundService : LifecycleService() {
         motionDetectedInChunk = false
         val outputOptions = FileOutputOptions.Builder(outputFile).build()
 
-        updateNotification("REC • ${chunkMin}m chunk • $camName")
+        updateNotification("REC • ${currentLens.uppercase()} • $camName")
 
-        activeRecording = capture.output
-            .prepareRecording(this, outputOptions)
-            .withAudioEnabled()
-            .start(ContextCompat.getMainExecutor(this)) { event ->
-                if (event is VideoRecordEvent.Finalize) {
-                    val hadMotion = motionDetectedInChunk
-                    if (!event.hasError()) {
-                        if (motionOnly && !hadMotion) {
-                            outputFile.delete()
-                            updateNotification("Skipped quiet chunk • Recording next...")
-                        } else {
-                            uploadExecutor.execute {
-                                uploadToSupabase(outputFile, fileName, safeCam, camName, chunkSec, hadMotion)
+        try {
+            activeRecording = capture.output
+                .prepareRecording(this, outputOptions)
+                .withAudioEnabled()
+                .start(ContextCompat.getMainExecutor(this)) { event ->
+                    if (event is VideoRecordEvent.Finalize) {
+                        activeRecording = null
+                        chunkStopHandler.removeCallbacks(chunkStopRunnable)
+
+                        val hadMotion = motionDetectedInChunk
+                        if (!event.hasError() && outputFile.length() > 10_000L) {
+                            if (motionOnly && !hadMotion) {
+                                outputFile.delete()
+                            } else {
+                                uploadExecutor.execute {
+                                    uploadToSupabase(outputFile, fileName, safeCam, camName, 60, hadMotion)
+                                }
                             }
+                        } else {
+                            outputFile.delete()
                         }
-                    } else {
-                        outputFile.delete()
-                    }
-                    if (isServiceRunning) {
-                        recordNextChunk()
+
+                        if (isServiceRunning && remoteRecording && !isSwitchingLens) {
+                            mainHandler.postDelayed({ startRecordingIfNeeded() }, 300L)
+                        }
                     }
                 }
-            }
 
-        // Stop current chunk after chunkSec and automatically loop to the next one
-        mainHandler.postDelayed({
-            if (isServiceRunning) {
-                activeRecording?.stop()
+            chunkStopHandler.removeCallbacks(chunkStopRunnable)
+            chunkStopHandler.postDelayed(chunkStopRunnable, 60_000L)
+        } catch (e: Exception) {
+            activeRecording = null
+            Log.e("FabsTechCam", "Start recording error: ${e.message}")
+        }
+    }
+
+    private fun analyzeMotion(image: ImageProxy) {
+        try {
+            val buffer = image.planes[0].buffer
+            val data = ByteArray(buffer.remaining())
+            buffer.get(data)
+            val previous = prevLuma
+            if (previous != null && previous.size == data.size) {
+                var diffSum = 0L
+                var samples = 0
+                var i = 0
+                while (i < data.size) {
+                    diffSum += abs((data[i].toInt() and 0xFF) - (previous[i].toInt() and 0xFF))
+                    samples++
+                    i += 64
+                }
+                if (samples > 0 && (diffSum / samples) > 18) motionDetectedInChunk = true
             }
-        }, chunkSec * 1000L)
+            prevLuma = data
+        } finally {
+            image.close()
+        }
     }
 
     private fun uploadToSupabase(
@@ -194,20 +357,11 @@ class CctvForegroundService : LifecycleService() {
         durationSec: Int,
         motionTriggered: Boolean
     ) {
-        val prefs = getSharedPreferences("sentinel_prefs", Context.MODE_PRIVATE)
-        val sbUrl = prefs.getString("sb_url", "")?.removeSuffix("/") ?: ""
-        val sbKey = prefs.getString("sb_key", "") ?: ""
-        if (sbUrl.isEmpty() || sbKey.isEmpty()) {
-            file.delete()
-            return
-        }
-
+        val (sbUrl, sbKey) = getSbConfig()
         val filePath = "$safeCam/$fileName"
         try {
-            // 1. Upload MP4 to Supabase Storage bucket `cctv-clips`
-            val uploadUrl = "$sbUrl/storage/v1/object/cctv-clips/$filePath"
             val uploadReq = Request.Builder()
-                .url(uploadUrl)
+                .url("$sbUrl/storage/v1/object/cctv-clips/$filePath")
                 .addHeader("Authorization", "Bearer $sbKey")
                 .addHeader("apikey", sbKey)
                 .addHeader("Content-Type", "video/mp4")
@@ -215,20 +369,18 @@ class CctvForegroundService : LifecycleService() {
                 .build()
 
             httpClient.newCall(uploadReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    Log.e("SentinelCam", "Storage upload failed: ${resp.code}")
-                    return
-                }
+                if (!resp.isSuccessful) return
             }
 
-            // 2. Insert clip metadata into `recordings` table
             val publicUrl = "$sbUrl/storage/v1/object/public/cctv-clips/$filePath"
             val json = JSONObject().apply {
                 put("file_name", fileName)
                 put("file_path", filePath)
                 put("public_url", publicUrl)
                 put("duration_sec", durationSec)
+                put("duration_seconds", durationSec)
                 put("size_bytes", file.length())
+                put("file_size_bytes", file.length())
                 put("camera_name", camName)
                 put("motion_triggered", motionTriggered)
             }
@@ -242,15 +394,11 @@ class CctvForegroundService : LifecycleService() {
                 .post(json.toString().toRequestBody("application/json".toMediaType()))
                 .build()
 
-            httpClient.newCall(dbReq).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    Log.i("SentinelCam", "Uploaded & indexed $fileName")
-                }
-            }
+            httpClient.newCall(dbReq).execute().close()
         } catch (e: Exception) {
-            Log.e("SentinelCam", "Upload error", e)
+            Log.e("FabsTechCam", "Upload error", e)
         } finally {
-            file.delete() // Free phone storage immediately after upload attempt
+            file.delete()
         }
     }
 
@@ -258,17 +406,16 @@ class CctvForegroundService : LifecycleService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "SentinelCam Background CCTV",
+                "FABSTECH CAM Service",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SentinelCam Active")
+            .setContentTitle("FABSTECH CAM")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
@@ -276,7 +423,6 @@ class CctvForegroundService : LifecycleService() {
     }
 
     private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIF_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 }
