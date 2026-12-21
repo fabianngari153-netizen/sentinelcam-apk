@@ -63,6 +63,7 @@ class CctvForegroundService : LifecycleService() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var intercomManager: WebRtcIntercomManager? = null
 
     @Volatile private var isServiceRunning = false
     private var isCameraReady = false
@@ -94,6 +95,12 @@ class CctvForegroundService : LifecycleService() {
         isServiceRunning = true
         initCameraProvider()
         startRemoteCommandPoller()
+
+        val (sbUrl, sbKey) = getSbConfig()
+        intercomManager = WebRtcIntercomManager(this, sbUrl, sbKey) { statusText ->
+            Log.i("FabsTechCam", statusText)
+        }
+        intercomManager?.start()
     }
 
     override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
@@ -103,6 +110,8 @@ class CctvForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         isServiceRunning = false
+        intercomManager?.stop()
+        intercomManager = null
         releaseCamera()
         mainHandler.removeCallbacksAndMessages(null)
         wakeLock?.let { if (it.isHeld) it.release() }
