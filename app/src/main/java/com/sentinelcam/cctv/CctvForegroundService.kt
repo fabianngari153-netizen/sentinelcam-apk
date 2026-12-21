@@ -1,9 +1,12 @@
 package com.sentinelcam.cctv
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -65,13 +68,11 @@ class CctvForegroundService : LifecycleService() {
     private var isCameraReady = false
     private var isSwitchingLens = false
 
-    // Remote state
     private var remoteRecording = true
     private var currentLens = "back"
     private var currentFlash = false
     private var currentZoom = 1.0f
 
-    // Motion Detection State
     private var prevLuma: ByteArray? = null
     @Volatile private var motionDetectedInChunk = false
 
@@ -102,10 +103,8 @@ class CctvForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         isServiceRunning = false
-        chunkStopHandler.removeCallbacksAndMessages(null)
+        releaseCamera()
         mainHandler.removeCallbacksAndMessages(null)
-        try { activeRecording?.stop() } catch (_: Exception) {}
-        activeRecording = null
         wakeLock?.let { if (it.isHeld) it.release() }
         uploadExecutor.shutdown()
         analysisExecutor.shutdown()
@@ -125,7 +124,12 @@ class CctvForegroundService : LifecycleService() {
         future.addListener({
             try {
                 cameraProvider = future.get()
-                bindCamera()
+                if (remoteRecording) {
+                    bindCamera()
+                } else {
+                    releaseCamera()
+                    updateNotification("Standby • Camera off (Paused remotely)")
+                }
             } catch (e: Exception) {
                 Log.e("FabsTechCam", "Camera provider failed", e)
                 updateNotification("Camera init failed")
@@ -133,8 +137,28 @@ class CctvForegroundService : LifecycleService() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun releaseCamera() {
+        try {
+            chunkStopHandler.removeCallbacks(chunkStopRunnable)
+            activeRecording?.stop()
+            activeRecording = null
+            cameraProvider?.unbindAll()
+            boundCamera = null
+            videoCapture = null
+            isCameraReady = false
+        } catch (e: Exception) {
+            Log.e("FabsTechCam", "Release camera error: ${e.message}")
+        }
+    }
+
     private fun bindCamera() {
         val provider = cameraProvider ?: return
+        if (!remoteRecording) {
+            releaseCamera()
+            updateNotification("Standby • Camera off (Paused remotely)")
+            return
+        }
+
         isCameraReady = false
 
         val recorder = Recorder.Builder()
@@ -159,12 +183,7 @@ class CctvForegroundService : LifecycleService() {
             isCameraReady = true
             isSwitchingLens = false
             applyCameraControls()
-
-            if (remoteRecording) {
-                startRecordingIfNeeded()
-            } else {
-                updateNotification("Standby • Paused remotely")
-            }
+            startRecordingIfNeeded()
         } catch (e: Exception) {
             isSwitchingLens = false
             Log.e("FabsTechCam", "Camera bind failed", e)
@@ -189,6 +208,7 @@ class CctvForegroundService : LifecycleService() {
 
     private fun startRemoteCommandPoller() {
         commandExecutor.execute {
+            var pollCount = 0
             while (isServiceRunning) {
                 try {
                     val (sbUrl, sbKey) = getSbConfig()
@@ -216,11 +236,57 @@ class CctvForegroundService : LifecycleService() {
                             }
                         }
                     }
+
+                    if (pollCount % 4 == 0) {
+                        pushLocationToSupabase()
+                    }
+                    pollCount++
                 } catch (e: Exception) {
                     Log.w("FabsTechCam", "Poll error (retrying): ${e.message}")
                 }
                 try { Thread.sleep(3000L) } catch (_: InterruptedException) { break }
             }
+        }
+    }
+
+    private fun pushLocationToSupabase() {
+        try {
+            val hasFine = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasFine && !hasCoarse) return
+
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val loc = (if (hasFine) lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) else null)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                ?: return
+
+            val (sbUrl, sbKey) = getSbConfig()
+            val isoTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date())
+
+            val payload = JSONObject().apply {
+                put("latitude", loc.latitude)
+                put("longitude", loc.longitude)
+                put("location_updated_at", isoTime)
+            }
+
+            val req = Request.Builder()
+                .url("$sbUrl/rest/v1/device_commands?id=eq.front_gate")
+                .addHeader("Authorization", "Bearer $sbKey")
+                .addHeader("apikey", sbKey)
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Prefer", "return=minimal")
+                .patch(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(req).execute().close()
+        } catch (e: Exception) {
+            Log.w("FabsTechCam", "Location push skipped: ${e.message}")
         }
     }
 
@@ -236,6 +302,19 @@ class CctvForegroundService : LifecycleService() {
         currentFlash = wantFlash
         currentZoom = wantZoom
 
+        if (recChanged) {
+            if (remoteRecording) {
+                currentLens = wantLens
+                if (!isCameraReady) bindCamera() else startRecordingIfNeeded()
+            } else {
+                releaseCamera()
+                updateNotification("Standby • Camera off (Paused remotely)")
+            }
+            return
+        }
+
+        if (!remoteRecording) return
+
         if (lensChanged) {
             isSwitchingLens = true
             currentLens = wantLens
@@ -244,24 +323,13 @@ class CctvForegroundService : LifecycleService() {
             try { activeRecording?.stop() } catch (_: Exception) {}
             activeRecording = null
             mainHandler.postDelayed({
-                if (isServiceRunning) bindCamera()
+                if (isServiceRunning && remoteRecording) bindCamera()
             }, 500L)
             return
         }
 
         if (flashChanged || zoomChanged) {
             applyCameraControls()
-        }
-
-        if (recChanged) {
-            if (remoteRecording) {
-                startRecordingIfNeeded()
-            } else {
-                chunkStopHandler.removeCallbacks(chunkStopRunnable)
-                try { activeRecording?.stop() } catch (_: Exception) {}
-                activeRecording = null
-                updateNotification("Standby • Paused remotely")
-            }
         }
     }
 
